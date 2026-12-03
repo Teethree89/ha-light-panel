@@ -4722,6 +4722,9 @@ function liveHtml(slug, ib = '') {
       : Date.now() + '-' + Math.random().toString(36).slice(2);
     let player = null;
     let endTimer = null;
+    // Bumped by every stop, so an HLS warm-up that finishes after Restart or
+    // Back does not start a stream nobody is watching.
+    let playerGeneration = 0;
     let hasVisibleFrame = false;
     let audioOn = true;
     let talkWs = null;
@@ -4779,6 +4782,78 @@ function liveHtml(slug, ib = '') {
         '&seconds=' + streamSeconds +
         '&force=1&session=' + session +
         '&cache=' + Date.now();
+    }
+
+    // Same query as the MPEG-TS stream. warm=1 marks the warm-up request, which
+    // the integration logs apart from the one the video element makes.
+    function hlsUrl(warm) {
+      const token = encodeURIComponent(accessToken || '');
+      const session = encodeURIComponent(sessionId);
+      return '/api/blink_liveview_proxy/cameras/' + encodeURIComponent(slug) +
+        '/hls/index.m3u8?token=' + token +
+        '&seconds=' + streamSeconds +
+        '&force=1&session=' + session +
+        '&cache=' + Date.now() +
+        (warm ? '&warm=1' : '');
+    }
+
+    // iPhone and iPad Safari (and the Home Assistant app's web view) have no
+    // Media Source Extensions, so mpegts.js cannot run there (E-WP-002). They
+    // play HLS natively, and the proxy serves an HLS rendition of the same
+    // stream; this mirrors the integration's own player. The warm-up request
+    // blocks until the camera is streaming, so the video element's playlist
+    // request gets an immediate answer: Safari gives up on a slow first
+    // playlist (blink-live-view-proxy #91).
+    async function startNativeHls() {
+      const generation = playerGeneration;
+      setLoading('Waking camera and waiting for video');
+      let warmStatus = 0;
+      try {
+        const response = await fetch(hlsUrl(true), { cache: 'no-store', credentials: 'same-origin' });
+        warmStatus = response.status;
+      } catch (error) {
+        // No answer at all: let the video element try and report what it sees.
+      }
+      if (generation !== playerGeneration) return;
+      if (warmStatus >= 400) {
+        setEnded('Live view could not start. E-WP-003 HTTP ' + warmStatus + '.');
+        return;
+      }
+
+      video.onplaying = () => {
+        statusText.textContent = 'Receiving video';
+        setTimeout(revealVideoIfReady, 250);
+      };
+      video.onloadeddata = revealVideoIfReady;
+      video.oncanplay = revealVideoIfReady;
+      video.ontimeupdate = revealVideoIfReady;
+      video.onended = () => {
+        stopPlayer();
+        setEnded('Live view ended.');
+      };
+      video.onerror = () => {
+        // MediaError codes: 1 aborted, 2 network, 3 decode, 4 not supported.
+        const code = video.error ? video.error.code : 0;
+        stopPlayer();
+        setEnded('Live view ended or the camera stopped sending video. E-WP-004' +
+          (code ? ' media error ' + code : '') + '.');
+      };
+
+      video.src = hlsUrl(false);
+      video.load();
+      syncAudioButton();
+      endTimer = setTimeout(() => {
+        stopPlayer();
+        setEnded(streamSeconds + ' second live view finished.');
+      }, (streamSeconds + 5) * 1000);
+
+      try {
+        await video.play();
+      } catch (error) {
+        if (generation === playerGeneration) {
+          statusText.textContent = 'Tap Restart to start live view. Browser may require a tap for audio.';
+        }
+      }
     }
 
     function pttUrl() {
@@ -5007,6 +5082,7 @@ function liveHtml(slug, ib = '') {
     }
 
     function stopPlayer() {
+      playerGeneration += 1;
       stopTalk(null, { recover: false });
       if (talkRecoveryTimer) {
         clearTimeout(talkRecoveryTimer);
@@ -5018,6 +5094,7 @@ function liveHtml(slug, ib = '') {
       }
       video.onplaying = null;
       video.onended = null;
+      video.onerror = null;
       video.onloadeddata = null;
       video.oncanplay = null;
       video.ontimeupdate = null;
@@ -5045,6 +5122,12 @@ function liveHtml(slug, ib = '') {
       }
 
       refreshFrameoAudioHardware();
+
+      const canMse = !!(window.mpegts && mpegts.getFeatureList().mseLivePlayback);
+      if (!canMse && video.canPlayType('application/vnd.apple.mpegurl') !== '') {
+        await startNativeHls();
+        return;
+      }
 
       if (!window.mpegts) {
         setEnded('Live player library did not load. E-WP-001');
